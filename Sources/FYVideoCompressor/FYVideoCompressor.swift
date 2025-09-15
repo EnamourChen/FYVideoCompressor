@@ -11,6 +11,7 @@ public class FYVideoCompressor {
         case noVideo
         case compressedFailed(_ error: Error)
         case outputPathNotValid(_ path: URL)
+        case cancelCompress
         
         public var errorDescription: String? {
             switch self {
@@ -20,6 +21,8 @@ public class FYVideoCompressor {
                 return error.localizedDescription
             case .outputPathNotValid(let path):
                 return "Output path is invalid: \(path)"
+            case .cancelCompress:
+                return "Cancel"
             }
         }
     }
@@ -146,6 +149,11 @@ public class FYVideoCompressor {
     
     public init() { }
     
+    public func cancelCompress() {
+        self.reader?.cancelReading()
+        self.writer?.cancelWriting()
+    }
+    
     /// Youtube suggests 1Mbps for 24 frame rate 360p video, 1Mbps = 1000_000bps.
     /// Custom quality will not be affected by this value.
     static public var minimumVideoBitrate = 1000 * 200
@@ -163,6 +171,7 @@ public class FYVideoCompressor {
                               quality: VideoQuality = .mediumQuality,
                               outputPath: URL? = nil,
                               frameReducer: VideoFrameReducer = ReduceFrameEvenlySpaced(),
+                              progressHandler: @escaping (Float) -> Void,
                               completion: @escaping (Result<URL, Error>) -> Void) {
         self.videoFrameReducer = frameReducer
         let asset = AVAsset(url: url)
@@ -228,11 +237,12 @@ public class FYVideoCompressor {
                   audioSettings,
                   targetFPS: quality.value.fps,
                   outputPath: _outputPath,
+                  progressHandler: progressHandler,
                   completion: completion)
     }
     
     /// Compress Video with config.
-    public func compressVideo(_ url: URL, config: CompressionConfig, frameReducer: VideoFrameReducer = ReduceFrameEvenlySpaced(), completion: @escaping (Result<URL, Error>) -> Void) {
+    public func compressVideo(_ url: URL, config: CompressionConfig, frameReducer: VideoFrameReducer = ReduceFrameEvenlySpaced(), progressHandler: @escaping (Float) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
         self.videoFrameReducer = frameReducer
         
         let asset = AVAsset(url: url)
@@ -313,6 +323,7 @@ public class FYVideoCompressor {
                   audioSettings,
                   targetFPS: config.fps,
                   outputPath: _outputPath,
+                  progressHandler: progressHandler,
                   completion: completion)
     }
     
@@ -342,6 +353,7 @@ public class FYVideoCompressor {
                            _ audioSettings: [String: Any]?,
                            targetFPS: Float,
                            outputPath: URL,
+                           progressHandler: @escaping (Float) -> Void,
                            completion: @escaping (Result<URL, Error>) -> Void) {
         // video
         let videoOutput = AVAssetReaderTrackOutput.init(track: videoTrack,
@@ -405,18 +417,27 @@ public class FYVideoCompressor {
             // output video
             group.enter()
             
-            let reduceFPS = targetFPS < videoTrack.nominalFrameRate
+            let fps = videoTrack.nominalFrameRate
+            let reduceFPS = targetFPS <= fps
             
             let frameIndexArr = videoFrameReducer.reduce(originalFPS: videoTrack.nominalFrameRate,
                                                          to: targetFPS,
                                                          with: Float(videoTrack.asset?.duration.seconds ?? 0.0))
+            let videoTrack = videoOutput.track
+            let duration = videoTrack.timeRange.duration
             
-            outputVideoDataByReducingFPS(videoInput: videoInput,
-                                         videoOutput: videoOutput,
-                                         frameIndexArr: reduceFPS ? frameIndexArr : []) {
+
+            let totalFrames = Int(round(duration.seconds * Double(fps)))
+            
+            outputVideoDataByReducingFPS(
+                videoInput: videoInput,
+                videoOutput: videoOutput,
+                frameIndexArr: reduceFPS ? frameIndexArr : [],
+                totalFrames: totalFrames,
+                progressHandler: progressHandler
+            ) {
                 self.group.leave()
             }
-            
             
             // output audio
             if let realAudioInput = audioInput, let realAudioOutput = audioOutput {
@@ -506,38 +527,51 @@ AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate,
     private func outputVideoDataByReducingFPS(videoInput: AVAssetWriterInput,
                                               videoOutput: AVAssetReaderTrackOutput,
                                               frameIndexArr: [Int],
-                                              completion: @escaping(() -> Void)) {
+                                              totalFrames: Int,
+                                              progressHandler: @escaping (Float) -> Void,
+                                              completion: @escaping (() -> Void)) {
         var counter = 0
         var index = 0
-        
+        let progressStep: Float = 0.01
+        var lastProgress: Float = 0
+
         videoInput.requestMediaDataWhenReady(on: videoCompressQueue) {
             while videoInput.isReadyForMoreMediaData {
                 if let buffer = videoOutput.copyNextSampleBuffer() {
+                    var appended = false
                     if frameIndexArr.isEmpty {
-                        videoInput.append(buffer)
-                    } else { // reduce FPS
-                        // append first frame
+                        appended = videoInput.append(buffer)
+                    } else {
                         if index < frameIndexArr.count {
                             let frameIndex = frameIndexArr[index]
                             if counter == frameIndex {
+                                appended = videoInput.append(buffer)
                                 index += 1
-                                videoInput.append(buffer)
                             }
                             counter += 1
                         } else {
-                            // Drop this frame
                             CMSampleBufferInvalidate(buffer)
                         }
                     }
-                    
+
+                    let progress = min(Float(counter) / Float(totalFrames), 1.0)
+                    if progress - lastProgress >= progressStep || progress == 1.0 {
+                        lastProgress = progress
+                        DispatchQueue.main.async {
+                            progressHandler(progress)
+                        }
+                    }
+
                 } else {
                     videoInput.markAsFinished()
+                    DispatchQueue.main.async { progressHandler(1.0) }
                     completion()
                     break
                 }
             }
         }
     }
+
     
     private func outputAudioData(_ audioInput: AVAssetWriterInput,
                                  audioOutput: AVAssetReaderTrackOutput,
